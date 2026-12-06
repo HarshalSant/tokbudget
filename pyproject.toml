@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tokbudget"
+version = "0.1.0"
+description = "Catch prompt changes that silently grow LLM token cost."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+authors = [
+    { name = "Harshal Sant", email = "harshalsant0@gmail.com" }
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Intended Audience :: Developers",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.urls]
+Homepage = "https://github.com/HarshalSant/tokbudget"
+
+[project.scripts]
+tokbudget = "tokbudget.cli:main"
+
+[project.optional-dependencies]
+tiktoken = ["tiktoken"]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,9 @@
+{
+  "files": {
+    "examples/prompts/summarize.md": {
+      "method": "heuristic",
+      "tokens": 110
+    }
+  },
+  "snapshot_version": 1
+}
