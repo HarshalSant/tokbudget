@@ -9,31 +9,87 @@ standard library.
 
 ## Install
 
+`tokbudget` isn't on PyPI yet — install it directly from this repository:
+
 ```bash
-pip install tokbudget
+pip install git+https://github.com/HarshalSant/tokbudget.git
 ```
 
-tiktoken is optional. Install it for OpenAI-accurate token counts:
+Or clone it and install in editable mode for local development:
 
 ```bash
-pip install "tokbudget[tiktoken]"
+git clone https://github.com/HarshalSant/tokbudget.git
+cd tokbudget
+pip install -e .
+```
+
+tiktoken is optional. Install it alongside for OpenAI-accurate token counts:
+
+```bash
+pip install "git+https://github.com/HarshalSant/tokbudget.git#egg=tokbudget[tiktoken]"
+# or, from a local clone:
+pip install -e ".[tiktoken]"
 ```
 
 Without tiktoken, `tokbudget` falls back to a character-based heuristic
-(see [Token-counting caveats](#token-counting-caveats)).
+(see [Token-counting caveats](#token-counting-caveats)). Run `tokbudget
+check` to see which method is actually in effect — the `SKIP` line reports
+it if the method ever differs from the baseline.
 
-## Quick start
+## How to use it
+
+Three steps, start to finish:
+
+**1. Point it at your prompt files and record a baseline.**
 
 ```bash
-# Record a baseline snapshot of your prompt files.
 tokbudget snapshot "prompts/**/*.md" -o .tokbudget.json
+```
 
-# Later, after editing prompts, check for regressions against the baseline.
+```
+recorded 4 prompt file(s) to .tokbudget.json
+```
+
+**2. Commit the baseline file.** `.tokbudget.json` is the thing CI will
+compare future changes against — treat it like a lockfile.
+
+```bash
+git add .tokbudget.json
+git commit -m "Add tokbudget baseline"
+```
+
+**3. Run `check` in CI (or locally before pushing) on every change.**
+
+```bash
 tokbudget check "prompts/**/*.md" --baseline .tokbudget.json --max-increase 10
 ```
 
-Commit `.tokbudget.json` to your repository. Re-run `snapshot` and commit the
-updated file whenever a prompt growth is intentional.
+If nobody touched a prompt, or a prompt only shrank, this exits `0`:
+
+```
+RESULT: PASS
+```
+
+If a prompt grew past the limit, it exits `1` and names the offender:
+
+```
+FAIL prompts/system.md: 412 -> 530 (+28.6%)
+RESULT: FAIL (1 regression(s))
+```
+
+**When the growth is intentional** (you added a real new instruction and
+accept the cost), re-run `snapshot` to update the baseline and commit it —
+that re-baselines the file so future `check` runs compare against the new,
+larger size instead of flagging it forever:
+
+```bash
+tokbudget snapshot "prompts/**/*.md" -o .tokbudget.json
+git add .tokbudget.json
+git commit -m "Re-baseline: prompts/system.md grew intentionally"
+```
+
+See [GitHub Actions example](#github-actions-example) below for wiring step
+3 into CI so this happens automatically on every pull request.
 
 ## Command reference
 
@@ -80,23 +136,74 @@ Output is one line per finding, followed by a result line:
 
 ## Architecture
 
-- **`tokbudget.counting`** — `count_tokens(text)` returns `(count, method)`.
-  It tries `tiktoken`'s `cl100k_base` encoding first (`method="tiktoken"`)
-  and falls back to a character-based heuristic (`method="heuristic"`) if
-  `tiktoken` isn't installed. The `tiktoken` call lives in its own function
-  so tests can force the fallback deterministically.
-- **`tokbudget.budget`** — the core logic:
-  - `collect(patterns)` expands glob patterns and counts tokens per file.
-  - `make_snapshot(patterns)` wraps `collect` with a version tag.
-  - `check(baseline, patterns, max_increase_pct)` compares current token
-    counts against a baseline and returns a `CheckResult`.
-  - `load_snapshot` / `save_snapshot` handle JSON (de)serialization.
-- **`tokbudget.cli`** — a thin `argparse`-based wrapper exposing `snapshot`
-  and `check` as subcommands, and a `main(argv=None) -> int` entry point.
+Three modules, each with one job, no module reaching outside its own layer:
 
-Data flow: `cli` parses arguments -> `budget` expands patterns and calls
-`counting.count_tokens` per file -> results are compared or serialized ->
-`cli` prints findings and returns an exit code.
+```
+                 ┌────────────────────┐
+  argv  ───────▶ │   tokbudget.cli     │  argparse: "snapshot" / "check"
+                 │   main(argv) -> int │  subcommands, prints output,
+                 └─────────┬───────────┘  returns the process exit code
+                           │ calls
+                           ▼
+                 ┌────────────────────┐
+                 │  tokbudget.budget   │  glob expansion, snapshot build,
+                 │  collect()          │  baseline comparison, JSON I/O.
+                 │  make_snapshot()    │  Owns every rule in this README's
+                 │  check()            │  "Design decisions" section.
+                 │  load/save_snapshot │
+                 └─────────┬───────────┘
+                           │ calls, per matched file
+                           ▼
+                 ┌────────────────────┐
+                 │ tokbudget.counting  │  count_tokens(text)
+                 │  count_tokens()     │  -> (count: int, method: str)
+                 └────────────────────┘
+```
+
+- **`tokbudget.counting`** — the only module that knows how to turn text
+  into a number. `count_tokens(text)` returns `(count, method)`. It tries
+  `tiktoken`'s `cl100k_base` encoding first (`method="tiktoken"`) and falls
+  back to a character-based heuristic (`method="heuristic"`) if `tiktoken`
+  isn't importable. The `tiktoken` call lives in its own private function,
+  `_count_with_tiktoken`, specifically so tests can monkeypatch *that*
+  function to raise `ImportError` and deterministically exercise the
+  fallback path without needing to uninstall a real package.
+
+- **`tokbudget.budget`** — the core logic, and the only module with
+  business rules in it:
+  - `_expand_patterns(patterns)` runs each glob pattern through
+    `glob.glob(..., recursive=True)` (so `**` works), filters to regular
+    files, de-duplicates across overlapping patterns, and normalizes paths
+    to `/`-separators so snapshots are portable across OSes.
+  - `collect(patterns)` reads each matched file as UTF-8 and calls
+    `count_tokens` (imported as `budget.count_tokens`, which is why tests
+    patch it at that name, not in `counting`) to build `{path: {"tokens",
+    "method"}}`.
+  - `make_snapshot(patterns)` wraps `collect()`'s output with a
+    `snapshot_version` tag.
+  - `check(baseline, patterns, max_increase_pct)` recomputes current counts
+    via `collect()` and diffs them against the baseline's `files`, bucketing
+    every path into exactly one of: a `Finding` in `regressions`, `new_files`,
+    `removed_files`, or `skipped_method_mismatch`. It raises `ValueError`
+    immediately if the baseline's `snapshot_version` doesn't match this
+    version of `tokbudget` — stale comparisons never happen silently.
+  - `load_snapshot` / `save_snapshot` are the only functions that touch
+    disk directly; everything else works on plain dicts, which is what
+    makes the whole module testable without a filesystem.
+
+- **`tokbudget.cli`** — a thin `argparse` wrapper around `budget`. It owns
+  *zero* business logic: it parses `snapshot`/`check` arguments, calls into
+  `budget`, formats each result as one printed line (`FAIL`/`NEW`/`GONE`/
+  `SKIP`, then a `RESULT:` line), and maps the outcome to an exit code via
+  `main(argv=None) -> int`. Keeping formatting here (not in `budget`) is
+  what lets the test suite call `check()` directly and assert on structured
+  `Finding` objects instead of parsing printed text.
+
+**Why three layers:** `counting` can be swapped (e.g. a future tokenizer)
+without `budget` changing. `budget` can be used as a library — e.g. from a
+pre-commit hook or a Python script — without going through the CLI at all.
+`cli` can change its flags or output format without touching comparison
+logic. Each layer is also independently unit-tested for exactly this reason.
 
 ## Snapshot format
 
@@ -164,7 +271,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install tokbudget
+      - run: pip install git+https://github.com/HarshalSant/tokbudget.git
       - run: tokbudget check "prompts/**/*.md" --baseline .tokbudget.json --max-increase 10
 ```
 
