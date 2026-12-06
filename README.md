@@ -26,7 +26,7 @@ pip install -e .
 tiktoken is optional. Install it alongside for OpenAI-accurate token counts:
 
 ```bash
-pip install "git+https://github.com/HarshalSant/tokbudget.git#egg=tokbudget[tiktoken]"
+pip install "tokbudget[tiktoken] @ git+https://github.com/HarshalSant/tokbudget.git"
 # or, from a local clone:
 pip install -e ".[tiktoken]"
 ```
